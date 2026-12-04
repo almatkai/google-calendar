@@ -386,7 +386,7 @@ def run(binary, fixture=False, probe=False, platform=None):
         info = json.loads(subprocess.check_output([str(Path(binary).resolve()), '--protocol-info'], timeout=5))
         build = json.loads(subprocess.check_output([str(Path(binary).resolve()), '--build-info'], timeout=5))
         check(build['fixtureNetwork'] is fixture, 'fixture feature selection')
-        check(info['commands'] == COMMANDS and info['version'] == '1.4.4', 'command inventory')
+        check(info['commands'] == COMMANDS and info['version'] == '1.4.5', 'command inventory')
         if probe:
             oauth_probe(binary, root, platform)
         else:

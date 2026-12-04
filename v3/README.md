@@ -5,13 +5,17 @@ list-events and list-calendars. This v3 crate leaves the original TypeScript
 extension and its 23 tools intact. Schema 3 / JSONL protocol 1; immutable SDK git
 revision is pinned in Cargo.toml and Cargo.lock. No app, Tauri, Bun or Node runtime.
 
-Set TEZBAR_GOOGLE_OAUTH_CLIENT_ID to your own Google Desktop OAuth application's
-client ID before launching the host process. This public identifier is not an API
-key; no Raycast client, machine credentials, client secret or existing Raycast
-tokens are used. Connect opens the consent URL through host.shell.open; loopback
+The first run shows a setup form: paste the client ID and client secret of your own
+Google OAuth client with the application type Desktop app (Google Cloud Console →
+APIs & Services → Credentials). Enable the Calendar and People APIs and appropriate
+consent for the scopes in src/domain.rs. The pair is stored in SDK
+dataDir/google-oauth-client/storage.json (Unix directory 0700/file 0600); Google
+treats a Desktop client secret as non-confidential but requires it at the token
+endpoint. TEZBAR_GOOGLE_OAUTH_CLIENT_ID remains a fallback client ID when nothing
+is saved. No Raycast client, machine credentials or existing Raycast tokens are used.
+Connect opens the consent URL through host.shell.open; loopback
 127.0.0.1 uses an ephemeral port, state and S256 PKCE with a 180s callback deadline.
-Commands allow 240s for authorization plus bounded HTTP calls. Enable Calendar and
-People APIs and appropriate consent for the scopes in src/domain.rs.
+Commands allow 240s for authorization plus bounded HTTP calls.
 
 Tokens live only in SDK dataDir/google-oauth/storage.json (atomic replacement,
 corruption rejected, Unix directory 0700/file 0600). The host may explicitly grant

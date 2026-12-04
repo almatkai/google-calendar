@@ -3,7 +3,7 @@
   "id": "com.tezbar.native.google-calendar",
   "slug": "google-calendar",
   "name": "Google Calendar",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "description": "Manage your Google calendar easily. Create events, search contacts, and check out your upcoming schedule.",
   "author": "thomas",
   "icon": "resources/icon.png",
