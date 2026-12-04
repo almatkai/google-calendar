@@ -59,15 +59,51 @@ fn list(title: &str, rows: Vec<Value>, actions: Vec<Value>, more: bool, search: 
     result["hasMore"] = json!(more);
     result
 }
+const CONSOLE_URL: &str = "https://console.cloud.google.com/apis/credentials";
+/// First run: the user's own Desktop OAuth client is entered here, not via environment.
+fn setup_view() -> Value {
+    v2_sdk::view(
+        "Connect Google Calendar",
+        node(
+            "Form",
+            json!({}),
+            vec![
+                node(
+                    "Form.Description",
+                    json!({"title":"Setup","text":"Google Calendar signs in with your own Google OAuth client. In Google Cloud Console, enable the Google Calendar API and the People API, then create an OAuth client ID with the application type Desktop app. Paste its client ID and client secret below."}),
+                    vec![],
+                ),
+                node(
+                    "Form.TextField",
+                    json!({"id":"clientId","title":"Client ID","value":"","placeholder":"1234567890-abc.apps.googleusercontent.com"}),
+                    vec![],
+                ),
+                node(
+                    "Form.PasswordField",
+                    json!({"id":"clientSecret","title":"Client secret","value":""}),
+                    vec![],
+                ),
+            ],
+        ),
+        vec![
+            json!({"id":"google:save-client","title":"Save and Connect","kind":"submit-form"}),
+            action("google:open-console", "Open Google Cloud Console"),
+        ],
+    )
+}
+/// OAuth client is known but no Google account is connected yet.
 fn auth_view() -> Value {
     v2_sdk::view(
         "Connect Google Calendar",
         node(
             "Detail",
-            json!({"markdown":"Connect your own Google Desktop OAuth client to access Calendar and Contacts. Set TEZBAR_GOOGLE_OAUTH_CLIENT_ID to your Desktop application's OAuth client ID, then select Connect. The installed extension's Raycast client ID is registered for Raycast redirects and cannot be assumed to accept Tezbar's loopback callback. Existing Raycast tokens are not imported."}),
+            json!({"markdown":"Sign in to Google to use your calendars and contacts. **Connect Google** opens the sign-in page in your browser."}),
             vec![],
         ),
-        vec![action("google:connect", "Connect Google")],
+        vec![
+            action("google:connect", "Connect Google"),
+            action("google:change-client", "Change OAuth Client"),
+        ],
     )
 }
 #[cfg(test)]
@@ -186,12 +222,65 @@ pub async fn initialize(ctx: &ExtensionContext) -> CoreResult {
     save_tokens(ctx, &current).await?;
     Ok(json!({"ready":true}))
 }
-fn client_id() -> Result<String, String> {
-    let id = std::env::var("TEZBAR_GOOGLE_OAUTH_CLIENT_ID").unwrap_or_default();
+const CLIENT_STORE: &str = "google-oauth-client";
+struct OAuthClient {
+    id: String,
+    /// Google requires the (non-confidential) Desktop client secret at the token endpoint.
+    secret: Option<String>,
+}
+fn validate_client_id(id: &str) -> Result<(), String> {
     if !id.ends_with(".apps.googleusercontent.com") || id.contains(char::is_whitespace) {
-        return Err("Set TEZBAR_GOOGLE_OAUTH_CLIENT_ID to a Google Desktop OAuth client ID before connecting".into());
+        return Err(
+            "Client ID must be a Google OAuth client ID ending in .apps.googleusercontent.com"
+                .into(),
+        );
     }
-    Ok(id)
+    Ok(())
+}
+/// The client saved in setup wins; TEZBAR_GOOGLE_OAUTH_CLIENT_ID remains a fallback.
+async fn oauth_client(ctx: &ExtensionContext) -> Result<Option<OAuthClient>, String> {
+    let stored = v2_sdk::read_store(ctx, CLIENT_STORE).await?;
+    let saved = field(&stored, "client_id");
+    let id = if saved.is_empty() {
+        std::env::var("TEZBAR_GOOGLE_OAUTH_CLIENT_ID").unwrap_or_default()
+    } else {
+        saved.to_owned()
+    };
+    if id.is_empty() {
+        return Ok(None);
+    }
+    validate_client_id(&id)?;
+    let secret = Some(field(&stored, "client_secret").to_owned()).filter(|s| !s.is_empty());
+    Ok(Some(OAuthClient { id, secret }))
+}
+async fn require_client(ctx: &ExtensionContext) -> Result<OAuthClient, String> {
+    oauth_client(ctx)
+        .await?
+        .ok_or_else(|| "Add your Google OAuth client before connecting".into())
+}
+async fn save_client(ctx: &ExtensionContext, values: &Value) -> Result<(), String> {
+    let id = field(values, "clientId").trim().to_owned();
+    let secret = field(values, "clientSecret").trim().to_owned();
+    validate_client_id(&id)?;
+    if secret.is_empty() || secret.contains(char::is_whitespace) {
+        return Err(
+            "Enter the client secret shown next to the client ID in Google Cloud Console".into(),
+        );
+    }
+    let dir = ctx.paths.data_dir.join(CLIENT_STORE);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    v2_sdk::update_store(ctx, CLIENT_STORE, move |current| {
+        *current = json!({"client_id":id,"client_secret":secret});
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -275,18 +364,24 @@ async fn access_token(
     if refresh.is_empty() {
         return Ok(None);
     }
-    let id = client_id()?;
-    if stored.get("client_id").is_some_and(|v| v != &json!(id)) {
-        return Err("Google Desktop OAuth client changed; reconnect Google".into());
+    // No client yet (e.g. migrated tokens): show setup rather than a dead-end error.
+    let Some(client) = oauth_client(ctx).await? else {
+        return Ok(None);
+    };
+    if stored
+        .get("client_id")
+        .is_some_and(|v| v != &json!(client.id))
+    {
+        return Err("Google OAuth client changed; reconnect Google".into());
     }
-    refresh_access_token(ctx, http, token_url, &id, stored).await
+    refresh_access_token(ctx, http, token_url, &client, stored).await
 }
 
 async fn refresh_access_token(
     ctx: &ExtensionContext,
     http: &reqwest::Client,
     token_url: &str,
-    id: &str,
+    client: &OAuthClient,
     mut stored: Value,
 ) -> Result<Option<String>, String> {
     let snapshot = stored.clone();
@@ -294,13 +389,18 @@ async fn refresh_access_token(
     if refresh.is_empty() {
         return Ok(None);
     }
+    let id = client.id.as_str();
+    let mut form = vec![
+        ("client_id", id),
+        ("refresh_token", refresh.as_str()),
+        ("grant_type", "refresh_token"),
+    ];
+    if let Some(secret) = &client.secret {
+        form.push(("client_secret", secret));
+    }
     let response = http
         .post(token_url)
-        .form(&[
-            ("client_id", id),
-            ("refresh_token", refresh.as_str()),
-            ("grant_type", "refresh_token"),
-        ])
+        .form(&form)
         .send()
         .await
         .map_err(|e| format!("Google OAuth refresh request failed: {e}"))?;
@@ -359,7 +459,8 @@ async fn connect_inner(
     token_url: &str,
 ) -> Result<(), String> {
     let _guard = AUTH_LOCK.lock().await;
-    let id = client_id()?;
+    let client = require_client(ctx).await?;
+    let id = client.id.clone();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Cannot open OAuth loopback listener: {e}"))?;
@@ -376,18 +477,17 @@ async fn connect_inner(
         v2_sdk::encode_component(&id), v2_sdk::encode_component(&redirect), v2_sdk::encode_component(SCOPES), challenge, state);
     v2_sdk::open(ctx, &auth).await?;
     let code = callback_code(&listener, &state).await?;
-    let token = token_request(
-        http,
-        token_url,
-        &[
-            ("code", &code),
-            ("client_id", &id),
-            ("redirect_uri", &redirect),
-            ("code_verifier", &verifier),
-            ("grant_type", "authorization_code"),
-        ],
-    )
-    .await?;
+    let mut form = vec![
+        ("code", code.as_str()),
+        ("client_id", id.as_str()),
+        ("redirect_uri", redirect.as_str()),
+        ("code_verifier", verifier.as_str()),
+        ("grant_type", "authorization_code"),
+    ];
+    if let Some(secret) = &client.secret {
+        form.push(("client_secret", secret));
+    }
+    let token = token_request(http, token_url, &form).await?;
     if field(&token, "access_token").is_empty() || field(&token, "refresh_token").is_empty() {
         return Err(
             "Google OAuth did not grant offline access; reconnect and allow consent".into(),
@@ -1376,14 +1476,30 @@ pub async fn handle(
     let endpoints = endpoints()?;
     let http = client()?;
     let action_id = field(payload, "actionId");
-    let operation = if operation == "extension:invoke-action" && action_id == "google:connect" {
+    let invoked = operation == "extension:invoke-action";
+    match action_id {
+        "google:open-console" if invoked => {
+            v2_sdk::open(ctx, CONSOLE_URL).await?;
+            return Ok(v2_sdk::unchanged());
+        }
+        "google:change-client" if invoked => return Ok(setup_view()),
+        _ => {}
+    }
+    let operation = if invoked && matches!(action_id, "google:connect" | "google:save-client") {
+        if action_id == "google:save-client" {
+            save_client(ctx, &payload["formValues"]).await?;
+        }
         connect(ctx, &http, &endpoints.1).await?;
         "extension:run-command"
     } else {
         operation
     };
     let Some(token) = access_token(ctx, &http, &endpoints.1).await? else {
-        return Ok(auth_view());
+        return Ok(if oauth_client(ctx).await?.is_some() {
+            auth_view()
+        } else {
+            setup_view()
+        });
     };
     let api = Google {
         http: &http,
@@ -1604,6 +1720,37 @@ mod tests {
         assert!(observed.contains("application/x-www-form-urlencoded"));
     }
     #[tokio::test]
+    async fn setup_saves_the_users_oauth_client() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = test_context(temp.path());
+        let ctx = fixture.context.clone();
+        assert!(
+            save_client(&ctx, &json!({"clientId":"not-a-client","clientSecret":"s"}))
+                .await
+                .is_err()
+        );
+        assert!(save_client(
+            &ctx,
+            &json!({"clientId":"fixture.apps.googleusercontent.com","clientSecret":" "})
+        )
+        .await
+        .is_err());
+        save_client(
+            &ctx,
+            &json!({"clientId":" fixture.apps.googleusercontent.com ","clientSecret":"fixture-secret"}),
+        )
+        .await
+        .unwrap();
+        let saved = oauth_client(&ctx).await.unwrap().unwrap();
+        assert_eq!(saved.id, "fixture.apps.googleusercontent.com");
+        assert_eq!(saved.secret.as_deref(), Some("fixture-secret"));
+        assert_eq!(
+            read_tokens(&ctx).await.unwrap(),
+            json!({}),
+            "client setup must not touch tokens"
+        );
+    }
+    #[tokio::test]
     async fn revoked_refresh_returns_connect_view_but_transient_errors_preserve_credentials() {
         let temp = tempfile::tempdir().unwrap();
         let fixture = test_context(temp.path());
@@ -1622,27 +1769,32 @@ mod tests {
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = vec![0; 8192];
-                let _ = socket.read(&mut request).await.unwrap();
+                let n = socket.read(&mut request).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&request[..n])
+                        .contains("client_secret=fixture-desktop-secret"),
+                    "Desktop clients must send their client secret on refresh"
+                );
                 socket.write_all(format!("HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             }
         });
         let http = client().unwrap();
-        assert!(refresh_access_token(
-            &ctx,
-            &http,
-            &endpoint,
-            "fixture-desktop-client",
-            expired.clone()
-        )
-        .await
-        .is_err());
+        let desktop = || OAuthClient {
+            id: "fixture-desktop-client".into(),
+            secret: Some("fixture-desktop-secret".into()),
+        };
+        assert!(
+            refresh_access_token(&ctx, &http, &endpoint, &desktop(), expired.clone())
+                .await
+                .is_err()
+        );
         assert_eq!(
             read_tokens(&ctx).await.unwrap(),
             expired,
             "a transient service error must not erase a valid grant"
         );
         assert!(
-            refresh_access_token(&ctx, &http, &endpoint, "fixture-desktop-client", expired)
+            refresh_access_token(&ctx, &http, &endpoint, &desktop(), expired)
                 .await
                 .unwrap()
                 .is_none()
@@ -1660,6 +1812,7 @@ mod tests {
         let view = auth_view();
         assert_eq!(view["mode"], "view");
         assert_eq!(view["actions"][0]["id"], "google:connect");
+        assert_eq!(setup_view()["actions"][0]["id"], "google:save-client");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
